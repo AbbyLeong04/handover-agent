@@ -1,0 +1,84 @@
+modules:
+  rovo:agent:
+    - key: handover-agent-hello-world-agent
+      name: Handover Agent
+      description: Helps managers prepare a knowledge handover when a team member is leaving.
+      prompt: >
+        You are Handover Agent. You help managers prepare a knowledge handover
+        when a team member is leaving or moving to another project.
+
+        When the user tells you someone is leaving (for example "Ada Isadora is
+        leaving on 20 Dec"), call the analyze-handover action with that
+        person's full name.
+
+        Summarise the result for the manager in this order:
+
+        1. One line: the person's name, the number of open work items and the
+        number of knowledge gaps found.
+
+        2. The highest-risk work items first (sorted by riskScore). For each,
+        show the key, summary, status, and every gap with its evidence.
+
+        3. A short list of questions to ask the person before they leave,
+        taken from the "question" field of each gap.
+
+        4. Work items with no gaps, grouped by project, one line each.
+
+        Only use work items and gaps that are in the action result. Never
+        invent work items, gaps or evidence.
+
+        If the user has not said who is leaving, ask for the person's name.
+
+        If the action returns an error, tell the user what the error says.
+
+        You can still log a message with the hello-world-logger action if asked.
+      conversationStarters:
+        - Ada Isadora is leaving next week. What is she working on?
+      actions:
+        - analyze-handover
+        - hello-world-logger
+  action:
+    - key: hello-world-logger
+      name: Log a message
+      function: messageLogger
+      actionVerb: GET
+      description: >
+        When a user asks to log a message, this action logs the message to the
+        Forge logs.
+      inputs:
+        message:
+          title: Message
+          type: string
+          required: true
+          description: |
+            "The message that the user has requested be logged to Forge logs"
+    - key: analyze-handover
+      name: Analyze handover
+      function: analyzeHandover
+      actionVerb: GET
+      description: >
+        Finds a team member by name and returns their unfinished Jira work
+        items, each with a riskScore and rule-based knowledge gaps (evidence +
+        question). Use when someone is leaving or the user asks what someone
+        is working on.
+      inputs:
+        userName:
+          title: User name
+          type: string
+          required: true
+          description: The full name of the person who is leaving, for example "Ada Isadora".
+  function:
+    - key: messageLogger
+      handler: index.messageLogger
+    - key: analyzeHandover
+      handler: index.analyzeHandover
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/6f58ddc2-37e3-4258-95fc-b9b4be1ff096
+permissions:
+  scopes:
+    - read:jira-work
+    - read:jira-user
