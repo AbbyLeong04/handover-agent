@@ -24,6 +24,11 @@ modules:
 
         4. Work items with no gaps, grouped by project, one line each.
 
+        5. Knowledge concentration risks from the knowledgeConcentration
+        field. For each project, say what share of the team's resolved work
+        this person handled, using the evidence, and the question to ask. If
+        the list is empty, say that no concentration risk was found.
+
         Only use work items and gaps that are in the action result. Never
         invent work items, gaps or evidence.
 

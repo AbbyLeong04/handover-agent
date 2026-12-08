@@ -95,11 +95,15 @@ export async function analyzeHandover(payload) {
     `Found ${workItems.length} open work items and ${totalGaps} knowledge gaps for ${person.displayName}`
   );
 
+  // ---------- 4. 知识集中度（看历史，不看单个任务） ----------
+  const knowledgeConcentration = await detectKnowledgeConcentration(person);
+
   return {
     person: { name: person.displayName, accountId: person.accountId },
     openWorkCount: workItems.length,
     totalGaps: totalGaps,
     workItems: workItems,
+    knowledgeConcentration: knowledgeConcentration,
   };
 }
 
@@ -187,4 +191,114 @@ function extractText(node) {
 function daysBetween(earlier, later) {
   const MS_PER_DAY = 1000 * 60 * 60 * 24;
   return Math.floor((later.getTime() - earlier.getTime()) / MS_PER_DAY);
+}
+
+
+// ================== 知识集中度（统计历史数据） ==================
+
+const LOOKBACK_DAYS = 365;           // 看过去多少天
+const MIN_PERSON_RESOLVED = 5;       // 这个人至少要处理过几个，才值得判断
+const CONCENTRATION_THRESHOLD = 0.5; // 占比达到多少算"集中"（0.5 = 50%）
+
+async function detectKnowledgeConcentration(person) {
+  // ① 拿这个人过去一年完成的任务（只要 project 字段就够了）
+  const personJql =
+    `assignee = "${person.accountId}" AND statusCategory = Done ` +
+    `AND resolved >= -${LOOKBACK_DAYS}d`;
+  const personIssues = await searchAllIssues(personJql, ['project'], 5);
+
+  console.log(
+    `Concentration: ${person.displayName} resolved ${personIssues.length} items in the last ${LOOKBACK_DAYS} days`
+  );
+
+  // ② 按项目分组计数
+  const countsByProject = {};
+  for (const issue of personIssues) {
+    const project = issue.fields.project;
+    if (!countsByProject[project.key]) {
+      countsByProject[project.key] = { key: project.key, name: project.name, personResolved: 0 };
+    }
+    countsByProject[project.key].personResolved += 1;
+  }
+
+  // ③ 对每个项目，查整个团队同期完成了多少
+  const results = [];
+  for (const project of Object.values(countsByProject)) {
+    if (project.personResolved < MIN_PERSON_RESOLVED) continue; // 样本太少，跳过
+
+    const teamJql =
+      `project = "${project.key}" AND statusCategory = Done ` +
+      `AND resolved >= -${LOOKBACK_DAYS}d`;
+    const teamResolved = await countIssues(teamJql);
+    if (teamResolved === 0) continue;
+
+    // ④ 算比例
+    const share = project.personResolved / teamResolved;
+    const sharePercent = Math.round(share * 100);
+    console.log(
+      `Concentration: ${project.key} ${project.personResolved}/${teamResolved} = ${sharePercent}%`
+    );
+
+    if (share >= CONCENTRATION_THRESHOLD) {
+      results.push({
+        projectKey: project.key,
+        projectName: project.name,
+        personResolved: project.personResolved,
+        teamResolved: teamResolved,
+        sharePercent: sharePercent,
+        evidence: `${person.displayName} resolved ${project.personResolved} of ${teamResolved} items (${sharePercent}%) in ${project.name} in the last ${LOOKBACK_DAYS} days.`,
+        question: `Who else can handle ${project.name} work, and what does someone need to know to take it over?`,
+      });
+    }
+  }
+
+  results.sort((a, b) => b.sharePercent - a.sharePercent);
+  return results;
+}
+
+// 用 JQL 搜索，自动翻页（每页最多 100 个，最多 maxPages 页）
+async function searchAllIssues(jql, fields, maxPages) {
+  let allIssues = [];
+  let nextPageToken = undefined;
+
+  for (let page = 0; page < maxPages; page++) {
+    const body = { jql: jql, fields: fields, maxResults: 100 };
+    if (nextPageToken) body.nextPageToken = nextPageToken;
+
+    const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    if (!res.ok) {
+      console.error(`searchAllIssues failed: ${res.status} ${await res.text()}`);
+      break;
+    }
+
+    const data = await res.json();
+    allIssues = allIssues.concat(data.issues || []);
+
+    if (!data.nextPageToken) break; // 没有下一页了
+    nextPageToken = data.nextPageToken;
+  }
+
+  return allIssues;
+}
+
+// 只要数量、不要内容时用这个，比搜索快很多
+async function countIssues(jql) {
+  const res = await api.asApp().requestJira(route`/rest/api/3/search/approximate-count`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jql: jql }),
+  });
+
+  if (!res.ok) {
+    console.error(`countIssues failed: ${res.status} ${await res.text()}`);
+    return 0;
+  }
+
+  const data = await res.json();
+  return data.count || 0;
 }
