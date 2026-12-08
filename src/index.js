@@ -202,13 +202,22 @@ const CONCENTRATION_THRESHOLD = 0.5; // 占比达到多少算"集中"（0.5 = 50
 
 async function detectKnowledgeConcentration(person) {
   // ① 拿这个人过去一年完成的任务（只要 project 字段就够了）
-  const personJql =
-    `assignee = "${person.accountId}" AND statusCategory = Done ` +
-    `AND resolved >= -${LOOKBACK_DAYS}d`;
-  const personIssues = await searchAllIssues(personJql, ['project'], 5);
+  // 先看过去一年；如果过去一年什么都没有（例如数据很旧），就改看全部历史
+  let timeFilter = ` AND resolved >= -${LOOKBACK_DAYS}d`;
+  let periodLabel = `in the last ${LOOKBACK_DAYS} days`;
+
+  const baseJql = `assignee = "${person.accountId}" AND statusCategory = Done`;
+  let personIssues = await searchAllIssues(baseJql + timeFilter, ['project'], 5);
+
+  if (personIssues.length === 0) {
+    console.log(`Concentration: nothing resolved ${periodLabel}, falling back to all history`);
+    timeFilter = '';
+    periodLabel = 'across all recorded history';
+    personIssues = await searchAllIssues(baseJql, ['project'], 5);
+  }
 
   console.log(
-    `Concentration: ${person.displayName} resolved ${personIssues.length} items in the last ${LOOKBACK_DAYS} days`
+    `Concentration: ${person.displayName} resolved ${personIssues.length} items ${periodLabel}`
   );
 
   // ② 按项目分组计数
@@ -226,9 +235,7 @@ async function detectKnowledgeConcentration(person) {
   for (const project of Object.values(countsByProject)) {
     if (project.personResolved < MIN_PERSON_RESOLVED) continue; // 样本太少，跳过
 
-    const teamJql =
-      `project = "${project.key}" AND statusCategory = Done ` +
-      `AND resolved >= -${LOOKBACK_DAYS}d`;
+    const teamJql = `project = "${project.key}" AND statusCategory = Done` + timeFilter;
     const teamResolved = await countIssues(teamJql);
     if (teamResolved === 0) continue;
 
@@ -246,7 +253,7 @@ async function detectKnowledgeConcentration(person) {
         personResolved: project.personResolved,
         teamResolved: teamResolved,
         sharePercent: sharePercent,
-        evidence: `${person.displayName} resolved ${project.personResolved} of ${teamResolved} items (${sharePercent}%) in ${project.name} in the last ${LOOKBACK_DAYS} days.`,
+        evidence: `${person.displayName} resolved ${project.personResolved} of ${teamResolved} items (${sharePercent}%) in ${project.name} ${periodLabel}.`,
         question: `Who else can handle ${project.name} work, and what does someone need to know to take it over?`,
       });
     }
