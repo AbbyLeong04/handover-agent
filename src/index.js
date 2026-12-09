@@ -98,12 +98,16 @@ export async function analyzeHandover(payload) {
   // ---------- 4. 知识集中度（看历史，不看单个任务） ----------
   const knowledgeConcentration = await detectKnowledgeConcentration(person);
 
+  // ---------- 5. Confluence 页面缺口 ----------
+  const confluencePages = await detectConfluenceGaps(person);
+
   return {
     person: { name: person.displayName, accountId: person.accountId },
     openWorkCount: workItems.length,
     totalGaps: totalGaps,
     workItems: workItems,
     knowledgeConcentration: knowledgeConcentration,
+    confluencePages: confluencePages,
   };
 }
 
@@ -308,4 +312,105 @@ async function countIssues(jql) {
 
   const data = await res.json();
   return data.count || 0;
+}
+
+
+// ================== Confluence 缺口（R3、R5） ==================
+
+const STALE_DAYS = 365; // R5：超过几天没更新算过期
+
+async function detectConfluenceGaps(person) {
+  // ① 用 CQL 找出这个人参与过的页面
+  const cql = `type = page AND contributor = "${person.accountId}" ORDER BY lastmodified DESC`;
+
+  const searchRes = await api
+    .asApp()
+    .requestConfluence(route`/wiki/rest/api/search?cql=${cql}&limit=50`);
+
+  if (!searchRes.ok) {
+    console.error(`Confluence search failed: ${searchRes.status} ${await searchRes.text()}`);
+    return [];
+  }
+
+  const data = await searchRes.json();
+  const baseUrl = (data._links && data._links.base) || '';
+  const results = data.results || [];
+  console.log(`Confluence: found ${results.length} pages for ${person.displayName}`);
+
+  const pages = [];
+
+  for (const result of results) {
+    if (!result.content || !result.content.id) continue;
+
+    const pageId = result.content.id;
+    const title = result.content.title;
+    const gaps = [];
+
+    // ② R3：版本历史里，是不是只有这个人改过
+    const history = await getPageVersionAuthors(pageId);
+    const otherAuthors = history.authorIds.filter((id) => id !== person.accountId);
+
+    if (history.authorIds.length > 0 && otherAuthors.length === 0) {
+      gaps.push({
+        rule: 'R3_SINGLE_AUTHOR',
+        score: 2,
+        evidence: `All ${history.versionCount} version(s) were written by ${person.displayName}. Nobody else has edited this page.`,
+        question: `Who else understands "${title}", and what important knowledge is not written in it yet?`,
+      });
+    }
+
+    // ③ R5：太久没更新
+    const lastModified = new Date(result.lastModified);
+    const daysSince = daysBetween(lastModified, new Date());
+
+    if (daysSince > STALE_DAYS) {
+      gaps.push({
+        rule: 'R5_STALE',
+        score: 1,
+        evidence: `Last updated ${daysSince} days ago.`,
+        question: `Is "${title}" still accurate? What has changed since it was last updated?`,
+      });
+    }
+
+    console.log(
+      `Confluence: "${title}" versions=${history.versionCount} otherAuthors=${otherAuthors.length} daysSince=${daysSince}`
+    );
+
+    pages.push({
+      title: title,
+      space: result.resultGlobalContainer?.title || 'Unknown space',
+      url: baseUrl + result.url,
+      lastModified: result.lastModified,
+      riskScore: gaps.reduce((sum, gap) => sum + gap.score, 0),
+      gaps: gaps.map((gap) => ({
+        rule: gap.rule,
+        evidence: gap.evidence,
+        question: gap.question,
+      })),
+    });
+  }
+
+  pages.sort((a, b) => b.riskScore - a.riskScore);
+  return pages;
+}
+
+// 拿页面的版本历史，返回"有哪些不同的作者"和"一共几个版本"
+async function getPageVersionAuthors(pageId) {
+  const res = await api
+    .asApp()
+    .requestConfluence(route`/wiki/api/v2/pages/${pageId}/versions?limit=50`);
+
+  if (!res.ok) {
+    console.error(`Page versions failed for ${pageId}: ${res.status} ${await res.text()}`);
+    return { authorIds: [], versionCount: 0 };
+  }
+
+  const data = await res.json();
+  const versions = data.results || [];
+  const authorIds = versions.map((v) => v.authorId).filter(Boolean);
+
+  return {
+    authorIds: [...new Set(authorIds)], // 去掉重复的作者
+    versionCount: versions.length,
+  };
 }

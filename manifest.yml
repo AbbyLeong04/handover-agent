@@ -20,7 +20,8 @@ modules:
         show the key, summary, status, and every gap with its evidence.
 
         3. A short list of questions to ask the person before they leave,
-        taken from the "question" field of each gap.
+        taken from the "question" field of each gap, including gaps on
+        Confluence pages.
 
         4. Work items with no gaps, grouped by project, one line each.
 
@@ -28,6 +29,10 @@ modules:
         field. For each project, say what share of the team's resolved work
         this person handled, using the evidence, and the question to ask. If
         the list is empty, say that no concentration risk was found.
+
+        6. Confluence pages from the confluencePages field. Show pages with
+        gaps first, with the page title as a link (url), the space, and each
+        gap's evidence. Then list the pages with no gaps, one line each.
 
         Only use work items and gaps that are in the action result. Never
         invent work items, gaps or evidence.
@@ -87,3 +92,7 @@ permissions:
   scopes:
     - read:jira-work
     - read:jira-user
+    - search:confluence
+    - read:confluence-content.all
+    - read:page:confluence
+    - write:page:confluence
