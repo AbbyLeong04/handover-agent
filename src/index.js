@@ -101,13 +101,22 @@ export async function analyzeHandover(payload) {
   // ---------- 5. Confluence 页面缺口 ----------
   const confluencePages = await detectConfluenceGaps(person);
 
+  // ---------- 6. 分类：风险类别 → 工作领域（项目 / 空间） ----------
+  const categories = buildHandoverCategories(workItems, confluencePages, knowledgeConcentration);
+  const totalQuestions = categories.reduce((sum, cat) => sum + cat.count, 0);
+  console.log(`Categories: ${categories.map((cat) => `${cat.id}=${cat.count}`).join(', ')}`);
+
   return {
     person: { name: person.displayName, accountId: person.accountId },
     openWorkCount: workItems.length,
-    totalGaps: totalGaps,
-    workItems: workItems,
-    knowledgeConcentration: knowledgeConcentration,
-    confluencePages: confluencePages,
+    totalQuestions: totalQuestions,
+    categories: categories,
+    workItemsWithoutGaps: workItems
+      .filter((item) => item.gaps.length === 0)
+      .map((item) => `${item.key}: ${item.summary}`),
+    pagesWithoutGaps: confluencePages
+      .filter((page) => page.gaps.length === 0)
+      .map((page) => page.title),
   };
 }
 
@@ -413,4 +422,100 @@ async function getPageVersionAuthors(pageId) {
     authorIds: [...new Set(authorIds)], // 去掉重复的作者
     versionCount: versions.length,
   };
+}
+
+
+// ================== 两层分类：风险类别 → 工作领域 ==================
+
+// 第一层：风险类别（顺序就是显示的顺序）
+const CATEGORY_DEFINITIONS = [
+  { id: 'IN_PROGRESS', name: 'Work in progress', rules: ['R1_SILENT_IN_PROGRESS'] },
+  { id: 'MISSING_CONTEXT', name: 'Work items missing context', rules: ['R2_MISSING_CONTEXT', 'R4_ISOLATED'] },
+  { id: 'SINGLE_OWNER_DOCS', name: 'Documents only this person wrote', rules: ['R3_SINGLE_AUTHOR'] },
+  { id: 'OUTDATED_DOCS', name: 'Possibly outdated documents', rules: ['R5_STALE'] },
+  { id: 'KNOWLEDGE_CONCENTRATION', name: 'Knowledge concentrated in this person', rules: ['CONCENTRATION'] },
+];
+
+function buildHandoverCategories(workItems, confluencePages, knowledgeConcentration) {
+  // ① 把三个来源的所有缺口，摊平成同一种格式的问题清单
+  const allQuestions = [];
+
+  for (const item of workItems) {
+    for (const gap of item.gaps) {
+      allQuestions.push({
+        rule: gap.rule,
+        area: item.project, // Jira：领域 = 项目
+        ref: item.key,
+        title: item.summary,
+        url: null,
+        riskScore: item.riskScore,
+        evidence: gap.evidence,
+        question: gap.question,
+      });
+    }
+  }
+
+  for (const page of confluencePages) {
+    for (const gap of page.gaps) {
+      allQuestions.push({
+        rule: gap.rule,
+        area: page.space, // Confluence：领域 = 空间
+        ref: null,
+        title: page.title,
+        url: page.url,
+        riskScore: page.riskScore,
+        evidence: gap.evidence,
+        question: gap.question,
+      });
+    }
+  }
+
+  for (const risk of knowledgeConcentration) {
+    allQuestions.push({
+      rule: 'CONCENTRATION',
+      area: risk.projectName,
+      ref: risk.projectKey,
+      title: risk.projectName,
+      url: null,
+      riskScore: 5,
+      evidence: risk.evidence,
+      question: risk.question,
+    });
+  }
+
+  // ② 先按类别分，再在每个类别里按领域分
+  const categories = CATEGORY_DEFINITIONS.map((definition) => {
+    const questionsInCategory = allQuestions.filter((q) => definition.rules.includes(q.rule));
+
+    const questionsByArea = {};
+    for (const q of questionsInCategory) {
+      if (!questionsByArea[q.area]) questionsByArea[q.area] = [];
+      questionsByArea[q.area].push({
+        ref: q.ref,
+        title: q.title,
+        url: q.url,
+        riskScore: q.riskScore,
+        evidence: q.evidence,
+        question: q.question,
+      });
+    }
+
+    const groups = Object.entries(questionsByArea)
+      .map(([area, questions]) => ({
+        area: area,
+        count: questions.length,
+        questions: questions.sort((a, b) => b.riskScore - a.riskScore),
+      }))
+      .sort((a, b) => b.count - a.count); // 问题多的领域排前面
+
+    return {
+      id: definition.id,
+      name: definition.name,
+      count: questionsInCategory.length,
+      groups: groups,
+    };
+  });
+
+  // 没有问题的类别不显示
+  return categories.filter((cat) => cat.count > 0);
 }

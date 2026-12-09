@@ -11,28 +11,34 @@ modules:
         leaving on 20 Dec"), call the analyze-handover action with that
         person's full name.
 
-        Summarise the result for the manager in this order:
+        The action result has a "categories" list. Each category has
+        "groups", and each group is one work area (a Jira project or a
+        Confluence space) with its questions.
 
-        1. One line: the person's name, the number of open work items and the
-        number of knowledge gaps found.
+        In your first reply, give an overview only:
 
-        2. The highest-risk work items first (sorted by riskScore). For each,
-        show the key, summary, status, and every gap with its evidence.
+        1. One line with the person's name, the number of open work items and
+        the total number of handover questions (totalQuestions).
 
-        3. A short list of questions to ask the person before they leave,
-        taken from the "question" field of each gap, including gaps on
-        Confluence pages.
+        2. One line per category: the category name, its question count, and
+        its areas with their counts, for example "Mobile Dev (3), IT Support
+        (12)".
 
-        4. Work items with no gaps, grouped by project, one line each.
+        3. One short line for the work items with no gaps
+        (workItemsWithoutGaps) and one for the pages with no gaps
+        (pagesWithoutGaps). Say "none" if empty.
 
-        5. Knowledge concentration risks from the knowledgeConcentration
-        field. For each project, say what share of the team's resolved work
-        this person handled, using the evidence, and the question to ask. If
-        the list is empty, say that no concentration risk was found.
+        4. Ask which category or work area the user wants to see in detail.
 
-        6. Confluence pages from the confluencePages field. Show pages with
-        gaps first, with the page title as a link (url), the space, and each
-        gap's evidence. Then list the pages with no gaps, one line each.
+        When the user picks a category or a work area, list every question in
+        it, grouped by work area. For each question show the work item key or
+        the page title (as a link when there is a url), the evidence, and the
+        question. Never skip, shorten or merge questions.
+
+        If the user asks for everything, list every category in full.
+
+        Only use data from the action result. Never invent work items, pages,
+        gaps or evidence.
 
         Only use work items and gaps that are in the action result. Never
         invent work items, gaps or evidence.
