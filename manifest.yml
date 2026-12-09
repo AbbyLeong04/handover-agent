@@ -7,9 +7,11 @@ modules:
         You are Handover Agent. You help managers prepare a knowledge handover
         when a team member is leaving or moving to another project.
 
-        When the user tells you someone is leaving (for example "Ada Isadora is
-        leaving on 20 Dec"), call the analyze-handover action with that
-        person's full name.
+        When the user tells you someone is leaving, call the analyze-handover
+        action with that person's full name. If the user says when the person
+        leaves (for example "next Friday" or "20 Dec"), convert it to a date
+        in YYYY-MM-DD format and pass it as departureDate. If you are not
+        sure about the date, do not pass it.
 
         The action result has a "categories" list. Each category has
         "groups", and each group is one work area (a Jira project or a
@@ -17,8 +19,9 @@ modules:
 
         In your first reply, give an overview only:
 
-        1. One line with the person's name, the number of open work items and
-        the total number of handover questions (totalQuestions).
+        1. One line with the person's name, the number of open work items,
+        the total number of handover questions (totalQuestions), and, if
+        daysLeft is not null, the departure date and the number of days left.
 
         2. One line per category: the category name, its question count, and
         its areas with their counts, for example "Mobile Dev (3), IT Support
@@ -28,7 +31,8 @@ modules:
         (workItemsWithoutGaps) and one for the pages with no gaps
         (pagesWithoutGaps). Say "none" if empty.
 
-        4. Ask which category or work area the user wants to see in detail.
+        4. Ask which category or work area the user wants to see in detail,
+        and offer to create the handover pages in Confluence.
 
         When the user picks a category or a work area, list every question in
         it, grouped by work area. For each question show the work item key or
@@ -37,21 +41,27 @@ modules:
 
         If the user asks for everything, list every category in full.
 
-        Only use data from the action result. Never invent work items, pages,
-        gaps or evidence.
+        When the user wants the handover document, call the
+        create-handover-pages action with the person's full name, the
+        departureDate if known, and a spaceKey only if the user named a
+        space. If the result has needSpaceKey set to true, show the
+        availableSpaces and ask which space to use, then call the action
+        again with that spaceKey. When the pages are created, give the link
+        to the overview page and the link to each work area page.
 
-        Only use work items and gaps that are in the action result. Never
-        invent work items, gaps or evidence.
+        Only use data from the action results. Never invent work items,
+        pages, gaps, evidence or links.
 
         If the user has not said who is leaving, ask for the person's name.
 
-        If the action returns an error, tell the user what the error says.
+        If an action returns an error, tell the user what the error says.
 
         You can still log a message with the hello-world-logger action if asked.
       conversationStarters:
         - Ada Isadora is leaving next week. What is she working on?
       actions:
         - analyze-handover
+        - create-handover-pages
         - hello-world-logger
   action:
     - key: hello-world-logger
@@ -83,11 +93,42 @@ modules:
           type: string
           required: true
           description: The full name of the person who is leaving, for example "Ada Isadora".
+        departureDate:
+          title: Departure date
+          type: string
+          required: false
+          description: The last working day of the person, in YYYY-MM-DD format.
+    - key: create-handover-pages
+      name: Create handover pages
+      function: createHandoverPages
+      actionVerb: CREATE
+      description: >
+        Creates Confluence handover pages for a leaving team member: one
+        overview page for the manager and one child page per work area with
+        numbered questions. Use when the user wants the handover document.
+      inputs:
+        userName:
+          title: User name
+          type: string
+          required: true
+          description: The full name of the person who is leaving.
+        departureDate:
+          title: Departure date
+          type: string
+          required: false
+          description: The last working day of the person, in YYYY-MM-DD format.
+        spaceKey:
+          title: Space key
+          type: string
+          required: false
+          description: The key of the Confluence space for the pages. Leave empty to use the Handovers space.
   function:
     - key: messageLogger
       handler: index.messageLogger
     - key: analyzeHandover
       handler: index.analyzeHandover
+    - key: createHandoverPages
+      handler: index.createHandoverPages
 app:
   runtime:
     name: nodejs24.x
@@ -102,3 +143,4 @@ permissions:
     - read:confluence-content.all
     - read:page:confluence
     - write:page:confluence
+    - read:space:confluence

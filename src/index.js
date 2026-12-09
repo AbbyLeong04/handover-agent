@@ -5,9 +5,9 @@ export function messageLogger(payload){
 }
 
 
-export async function analyzeHandover(payload) {
-  const userName = payload.userName;
-  console.log(`analyzeHandover called with userName: ${userName}`);
+// 分析的核心逻辑：analyze 和 create 两个 action 都会用到
+async function runHandoverAnalysis(userName) {
+  console.log(`runHandoverAnalysis called with userName: ${userName}`);
 
   // ---------- 1. 用名字找到这个人 ----------
   const userRes = await api.asApp().requestJira(
@@ -117,6 +117,19 @@ export async function analyzeHandover(payload) {
     pagesWithoutGaps: confluencePages
       .filter((page) => page.gaps.length === 0)
       .map((page) => page.title),
+  };
+}
+
+// ================== Action ①：分析（聊天用） ==================
+
+export async function analyzeHandover(payload) {
+  const result = await runHandoverAnalysis(payload.userName);
+  if (result.error) return result;
+
+  return {
+    ...result,
+    departureDate: payload.departureDate || null,
+    daysLeft: calculateDaysLeft(payload.departureDate),
   };
 }
 
@@ -518,4 +531,249 @@ function buildHandoverCategories(workItems, confluencePages, knowledgeConcentrat
 
   // 没有问题的类别不显示
   return categories.filter((cat) => cat.count > 0);
+}
+
+
+// ================== Action ②：生成 Confluence 交接页面 ==================
+
+export async function createHandoverPages(payload) {
+  const { userName, departureDate, spaceKey } = payload;
+  console.log(
+    `createHandoverPages called: userName=${userName} departureDate=${departureDate} spaceKey=${spaceKey}`
+  );
+
+  // ① 找到要放页面的空间
+  const spaceResult = await findHandoverSpace(spaceKey);
+  if (spaceResult.error || spaceResult.needSpaceKey) return spaceResult;
+  const space = spaceResult.space;
+  const baseUrl = spaceResult.baseUrl;
+
+  // ② 重新跑一次分析（不让 AI 抄数据，保证完整）
+  const analysis = await runHandoverAnalysis(userName);
+  if (analysis.error) return analysis;
+
+  const daysLeft = calculateDaysLeft(departureDate);
+  const generatedAt = new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+  const personName = analysis.person.name;
+
+  // ③ 给每个问题编号，再按"领域 → 类别"重新整理
+  const areas = groupQuestionsByArea(analysis.categories);
+
+  try {
+    // ④ 先建总页面（给老板）
+    const overviewTitle =
+      `Handover: ${personName}` +
+      (departureDate ? ` (leaving ${departureDate})` : '') +
+      ` · ${generatedAt}`;
+
+    const overviewPage = await createConfluencePage(
+      space.id,
+      overviewTitle,
+      buildOverviewPageBody(analysis, departureDate, daysLeft, generatedAt),
+      null,
+      baseUrl
+    );
+
+    // ⑤ 每个领域一个子页面（给接手的人）
+    const areaPages = [];
+    for (const area of areas) {
+      const areaTitle = `${personName} handover: ${area.area} · ${generatedAt}`;
+      const page = await createConfluencePage(
+        space.id,
+        areaTitle,
+        buildAreaPageBody(personName, area),
+        overviewPage.id,
+        baseUrl
+      );
+      areaPages.push({ area: area.area, questionCount: area.questionCount, url: page.url });
+    }
+
+    console.log(
+      `Created overview page ${overviewPage.id} and ${areaPages.length} area pages in space ${space.key}`
+    );
+
+    return {
+      success: true,
+      space: { key: space.key, name: space.name },
+      overviewPage: { title: overviewTitle, url: overviewPage.url },
+      areaPages: areaPages,
+    };
+  } catch (err) {
+    console.error(`createHandoverPages failed: ${err.message}`);
+    return { error: err.message };
+  }
+}
+
+// 找空间：有指定 key 就用它；没有就找名字叫 Handovers 的；都没有就请用户选
+async function findHandoverSpace(spaceKey) {
+  const headers = { Accept: 'application/json' };
+
+  if (spaceKey) {
+    const res = await api
+      .asApp()
+      .requestConfluence(route`/wiki/api/v2/spaces?keys=${spaceKey}`, { headers });
+    if (!res.ok) {
+      return { error: `Could not look up space "${spaceKey}" (status ${res.status}).` };
+    }
+    const data = await res.json();
+    const space = (data.results || [])[0];
+    if (!space) return { error: `No Confluence space found with key "${spaceKey}".` };
+    return { space: space, baseUrl: (data._links && data._links.base) || '' };
+  }
+
+  const res = await api
+    .asApp()
+    .requestConfluence(route`/wiki/api/v2/spaces?limit=250`, { headers });
+  if (!res.ok) {
+    return { error: `Could not list Confluence spaces (status ${res.status}).` };
+  }
+  const data = await res.json();
+  const spaces = data.results || [];
+  const handoverSpace = spaces.find((s) => (s.name || '').trim().toLowerCase() === 'handovers');
+
+  if (handoverSpace) {
+    console.log(`Using Handovers space: ${handoverSpace.key}`);
+    return { space: handoverSpace, baseUrl: (data._links && data._links.base) || '' };
+  }
+
+  return {
+    needSpaceKey: true,
+    message: 'No space named "Handovers" was found. Ask the user which space to use.',
+    availableSpaces: spaces.slice(0, 20).map((s) => ({ key: s.key, name: s.name })),
+  };
+}
+
+// 建一个 Confluence 页面（parentId 是 null 就建在空间最上层）
+async function createConfluencePage(spaceId, title, bodyHtml, parentId, baseUrl) {
+  const body = {
+    spaceId: spaceId,
+    status: 'current',
+    title: title,
+    body: { representation: 'storage', value: bodyHtml },
+  };
+  if (parentId) body.parentId = parentId;
+
+  const res = await api.asApp().requestConfluence(route`/wiki/api/v2/pages`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Could not create page "${title}" (status ${res.status}): ${await res.text()}`);
+  }
+
+  const data = await res.json();
+  const webui = (data._links && data._links.webui) || '';
+  return { id: data.id, url: baseUrl + webui };
+}
+
+// 给问题编号，并把"类别 → 领域"翻转成"领域 → 类别"
+function groupQuestionsByArea(categories) {
+  let questionNumber = 0;
+  const areasByName = {};
+
+  for (const category of categories) {
+    for (const group of category.groups) {
+      if (!areasByName[group.area]) {
+        areasByName[group.area] = { area: group.area, questionCount: 0, categories: [] };
+      }
+      const area = areasByName[group.area];
+
+      const numberedQuestions = group.questions.map((q) => {
+        questionNumber += 1;
+        return { id: `Q${questionNumber}`, ...q };
+      });
+
+      area.categories.push({ name: category.name, questions: numberedQuestions });
+      area.questionCount += numberedQuestions.length;
+    }
+  }
+
+  return Object.values(areasByName).sort((a, b) => b.questionCount - a.questionCount);
+}
+
+// 总页面的内容（Confluence storage 格式，就是 HTML）
+function buildOverviewPageBody(analysis, departureDate, daysLeft, generatedAt) {
+  const name = escapeHtml(analysis.person.name);
+  let html = '';
+
+  html += `<p>Generated by <strong>Handover Agent</strong> on ${generatedAt}. Every question below was detected by rules on Jira and Confluence data, with evidence.</p>`;
+
+  html += '<h2>Summary</h2><ul>';
+  html += `<li><strong>Person leaving:</strong> ${name}</li>`;
+  if (departureDate) {
+    const daysText = daysLeft !== null ? ` (${daysLeft} days left)` : '';
+    html += `<li><strong>Departure date:</strong> ${escapeHtml(departureDate)}${daysText}</li>`;
+  }
+  html += `<li><strong>Open work items:</strong> ${analysis.openWorkCount}</li>`;
+  html += `<li><strong>Handover questions:</strong> ${analysis.totalQuestions}</li>`;
+  html += '</ul>';
+
+  html += '<h2>Questions by category</h2>';
+  html += '<table><tbody><tr><th>Category</th><th>Questions</th><th>Work areas</th></tr>';
+  for (const category of analysis.categories) {
+    const areaText = category.groups
+      .map((g) => `${escapeHtml(g.area)} (${g.count})`)
+      .join(', ');
+    html += `<tr><td>${escapeHtml(category.name)}</td><td>${category.count}</td><td>${areaText}</td></tr>`;
+  }
+  html += '</tbody></table>';
+
+  html += '<h2>Work area pages</h2>';
+  html += '<p>Each work area has its own page, so a successor only needs to read their part.</p>';
+  html += '<ac:structured-macro ac:name="children" ac:schema-version="2" />';
+
+  html += '<h2>No gaps found</h2>';
+  html += `<p><strong>Work items:</strong> ${listOrNone(analysis.workItemsWithoutGaps)}</p>`;
+  html += `<p><strong>Pages:</strong> ${listOrNone(analysis.pagesWithoutGaps)}</p>`;
+
+  html += '<h2>How to answer</h2>';
+  html += `<p>${name} can open Rovo, choose Handover Agent, and answer the questions by number (for example Q3). The answers are written into the work area pages.</p>`;
+
+  return html;
+}
+
+// 每个领域子页面的内容
+function buildAreaPageBody(personName, area) {
+  let html = `<p>Handover questions for <strong>${escapeHtml(area.area)}</strong> from ${escapeHtml(personName)}: ${area.questionCount} question(s).</p>`;
+
+  for (const category of area.categories) {
+    html += `<h2>${escapeHtml(category.name)}</h2>`;
+
+    for (const q of category.questions) {
+      const subject = q.url
+        ? `<a href="${escapeHtml(q.url)}">${escapeHtml(q.title)}</a>`
+        : escapeHtml(q.ref ? `${q.ref}: ${q.title}` : q.title);
+
+      html += `<h3>${q.id} · ${subject}</h3>`;
+      html += `<p><strong>Evidence:</strong> ${escapeHtml(q.evidence)}</p>`;
+      html += `<p><strong>Question:</strong> ${escapeHtml(q.question)}</p>`;
+      html += '<p><strong>Answer:</strong> <em>(pending)</em></p>';
+    }
+  }
+
+  return html;
+}
+
+// 把特殊符号转成 HTML 安全的写法，例如 "Processes & Standards" 里的 &
+function escapeHtml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function listOrNone(items) {
+  return items && items.length > 0 ? items.map(escapeHtml).join(', ') : 'none';
+}
+
+// 离职日期 → 还剩几天（没有日期或格式不对就返回 null）
+function calculateDaysLeft(departureDate) {
+  if (!departureDate) return null;
+  const date = new Date(departureDate);
+  if (isNaN(date.getTime())) return null;
+  const MS_PER_DAY = 1000 * 60 * 60 * 24;
+  return Math.ceil((date.getTime() - Date.now()) / MS_PER_DAY);
 }
