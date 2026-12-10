@@ -52,32 +52,37 @@ modules:
         Only use data from the action results. Never invent work items,
         pages, gaps, evidence or links.
 
+        Interview mode: when the person who is leaving wants to answer their
+        handover questions (for example "I am Ada Isadora, let's do my
+        handover interview"), call get-handover-questions with their full
+        name. Tell them how many questions are pending. Then ask the pending
+        questions one at a time, starting with the lowest question number.
+        For each question, show its id, the work area, the subject and the
+        evidence, then ask the question.
+
+        After the person answers, call record-handover-answer with the
+        question id and their answer in their own words. Confirm it was
+        saved, say how many questions remain (remainingPending), and ask the
+        next question. If the person wants to skip a question, move on
+        without recording anything. If the person answers a specific
+        question by number (for example "Q12: ..."), record that answer
+        directly.
+
         If the user has not said who is leaving, ask for the person's name.
 
         If an action returns an error, tell the user what the error says.
 
-        You can still log a message with the hello-world-logger action if asked.
+        Never say an answer was saved unless record-handover-answer returned
+        success. If the action fails or the user cancels it, say clearly that
+        the answer was NOT saved, and ask whether to try again.
       conversationStarters:
         - Ada Isadora is leaving next week. What is she working on?
       actions:
         - analyze-handover
         - create-handover-pages
-        - hello-world-logger
+        - get-handover-questions
+        - record-handover-answer
   action:
-    - key: hello-world-logger
-      name: Log a message
-      function: messageLogger
-      actionVerb: GET
-      description: >
-        When a user asks to log a message, this action logs the message to the
-        Forge logs.
-      inputs:
-        message:
-          title: Message
-          type: string
-          required: true
-          description: |
-            "The message that the user has requested be logged to Forge logs"
     - key: analyze-handover
       name: Analyze handover
       function: analyzeHandover
@@ -122,13 +127,53 @@ modules:
           type: string
           required: false
           description: The key of the Confluence space for the pages. Leave empty to use the Handovers space.
+    - key: get-handover-questions
+      name: Get handover questions
+      function: getHandoverQuestions
+      actionVerb: GET
+      description: >
+        Reads the latest Confluence handover pages for a person and returns
+        the numbered handover questions that are still unanswered. Use when
+        the leaving person wants to answer their handover questions.
+      inputs:
+        userName:
+          title: User name
+          type: string
+          required: true
+          description: The full name of the person who is leaving.
+    - key: record-handover-answer
+      name: Record handover answer
+      function: recordHandoverAnswer
+      actionVerb: UPDATE
+      description: >
+        Writes the leaving person's answer to one numbered handover question
+        (for example Q3) into the Confluence handover page. Use after the
+        person answers a question.
+      inputs:
+        userName:
+          title: User name
+          type: string
+          required: true
+          description: The full name of the person who is leaving.
+        questionId:
+          title: Question ID
+          type: string
+          required: true
+          description: The question number, for example "Q3".
+        answer:
+          title: Answer
+          type: string
+          required: true
+          description: The person's answer, in their own words.
   function:
-    - key: messageLogger
-      handler: index.messageLogger
     - key: analyzeHandover
       handler: index.analyzeHandover
     - key: createHandoverPages
       handler: index.createHandoverPages
+    - key: getHandoverQuestions
+      handler: index.getHandoverQuestions
+    - key: recordHandoverAnswer
+      handler: index.recordHandoverAnswer
 app:
   runtime:
     name: nodejs24.x

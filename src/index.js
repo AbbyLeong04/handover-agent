@@ -1,10 +1,5 @@
 import api, { route } from '@forge/api';
 
-export function messageLogger(payload){
-  console.log(`Logging message: ${payload.message}`);
-}
-
-
 // 分析的核心逻辑：analyze 和 create 两个 action 都会用到
 async function runHandoverAnalysis(userName) {
   console.log(`runHandoverAnalysis called with userName: ${userName}`);
@@ -776,4 +771,239 @@ function calculateDaysLeft(departureDate) {
   if (isNaN(date.getTime())) return null;
   const MS_PER_DAY = 1000 * 60 * 60 * 24;
   return Math.ceil((date.getTime() - Date.now()) / MS_PER_DAY);
+}
+
+
+// ================== Action ③④：离职面谈（读取问题、记录回答） ==================
+
+// "·" 存进 Confluence 后，有可能被转成 &middot; 或 &#183;，三种写法都要认得
+const MIDDOT = '(?:·|&middot;|&#183;)';
+
+// 用来从页面里认出每一个问题区块（就是第 5 步 buildAreaPageBody 生成的格式）
+const QUESTION_BLOCK_REGEX = new RegExp(
+  `<h3[^>]*>(Q\\d+)\\s*${MIDDOT}\\s*([\\s\\S]*?)</h3>\\s*` +
+    `<p[^>]*><strong>Evidence:</strong>\\s*([\\s\\S]*?)</p>\\s*` +
+    `<p[^>]*><strong>Question:</strong>\\s*([\\s\\S]*?)</p>\\s*` +
+    `<p[^>]*><strong>Answer:</strong>\\s*([\\s\\S]*?)</p>`,
+  'g'
+);
+
+// ---------- Action ③：读出还没回答的问题 ----------
+export async function getHandoverQuestions(payload) {
+  console.log(`getHandoverQuestions called with userName: ${payload.userName}`);
+
+  const handover = await loadLatestHandover(payload.userName);
+  if (handover.error) return handover;
+
+  const allQuestions = handover.pages.flatMap(parseQuestions);
+
+  if (allQuestions.length === 0) {
+    const sample = handover.pages[0] ? handover.pages[0].body.slice(0, 500) : '(no pages)';
+    console.error(`No questions parsed. Sample body: ${sample}`);
+    return { error: 'Could not read any questions from the handover pages.' };
+  }
+
+  const pending = allQuestions
+    .filter((q) => !q.answered)
+    .sort((a, b) => questionNumber(a.id) - questionNumber(b.id));
+
+  console.log(
+    `Handover "${handover.overviewTitle}": ${allQuestions.length} questions, ${pending.length} pending`
+  );
+
+  return {
+    overviewTitle: handover.overviewTitle,
+    totalQuestions: allQuestions.length,
+    answeredCount: allQuestions.length - pending.length,
+    pendingCount: pending.length,
+    pendingQuestions: pending.map((q) => ({
+      id: q.id,
+      area: q.area,
+      subject: q.subject,
+      evidence: q.evidence,
+      question: q.question,
+    })),
+  };
+}
+
+// ---------- Action ④：把一个回答写进页面 ----------
+export async function recordHandoverAnswer(payload) {
+  const { userName, answer } = payload;
+  const questionId = normalizeQuestionId(payload.questionId);
+  console.log(`recordHandoverAnswer called: userName=${userName} questionId=${questionId}`);
+
+  if (!questionId) {
+    return { error: `"${payload.questionId}" is not a valid question id. Use a format like Q3.` };
+  }
+  if (!answer || !answer.trim()) {
+    return { error: 'The answer is empty.' };
+  }
+
+  const handover = await loadLatestHandover(userName);
+  if (handover.error) return handover;
+
+  // ① 找出这一题在哪个子页面
+  const answerRegex = buildAnswerRegex(questionId);
+  const page = handover.pages.find((p) => answerRegex.test(p.body));
+  if (!page) {
+    return { error: `Question ${questionId} was not found in the handover pages for ${userName}.` };
+  }
+
+  // ② 把 Answer 那一行换成新的回答
+  const recordedOn = new Date().toISOString().slice(0, 10);
+  const newBody = page.body.replace(
+    answerRegex,
+    (match, before, oldAnswer, after) =>
+      `${before}${escapeHtml(answer.trim())} <em>(recorded ${recordedOn})</em>${after}`
+  );
+
+  // ③ 存回 Confluence（版本号要 +1）
+  const updateRes = await api.asApp().requestConfluence(route`/wiki/api/v2/pages/${page.id}`, {
+    method: 'PUT',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: page.id,
+      status: 'current',
+      title: page.title,
+      body: { representation: 'storage', value: newBody },
+      version: {
+        number: page.versionNumber + 1,
+        message: `Answer to ${questionId} recorded by Handover Agent`,
+      },
+    }),
+  });
+
+  if (!updateRes.ok) {
+    const text = await updateRes.text();
+    console.error(`Update page failed: ${updateRes.status} ${text}`);
+    return { error: `Could not save the answer (status ${updateRes.status}).` };
+  }
+
+  // ④ 重新数一下还剩几题没回答
+  const remainingPending = handover.pages
+    .flatMap((p) => (p.id === page.id ? parseQuestions({ ...p, body: newBody }) : parseQuestions(p)))
+    .filter((q) => !q.answered).length;
+
+  console.log(`Recorded ${questionId} on "${page.title}". Remaining pending: ${remainingPending}`);
+
+  return {
+    success: true,
+    questionId: questionId,
+    area: page.area,
+    pageUrl: page.url,
+    remainingPending: remainingPending,
+  };
+}
+
+// ---------- 共用：找到这个人最新的交接页面和它的所有子页面 ----------
+async function loadLatestHandover(userName) {
+  // ① 用 CQL 找标题里有这个名字的页面，最新的排前面
+  const cql = `type = page AND title ~ "${userName}" ORDER BY created DESC`;
+  const searchRes = await api
+    .asApp()
+    .requestConfluence(route`/wiki/rest/api/search?cql=${cql}&limit=50`);
+
+  if (!searchRes.ok) {
+    console.error(`Handover search failed: ${searchRes.status} ${await searchRes.text()}`);
+    return { error: `Could not search for handover pages (status ${searchRes.status}).` };
+  }
+
+  const data = await searchRes.json();
+  const baseUrl = (data._links && data._links.base) || '';
+  const overview = (data.results || []).find(
+    (r) => r.content && (r.content.title || '').startsWith(`Handover: ${userName}`)
+  );
+
+  if (!overview) {
+    return { error: `No handover pages found for "${userName}". Create the handover pages first.` };
+  }
+
+  // ② 拿总页面下面的所有子页面
+  const childrenRes = await api
+    .asApp()
+    .requestConfluence(route`/wiki/api/v2/pages/${overview.content.id}/children?limit=50`);
+
+  if (!childrenRes.ok) {
+    console.error(`Children lookup failed: ${childrenRes.status} ${await childrenRes.text()}`);
+    return { error: `Could not read the handover work area pages (status ${childrenRes.status}).` };
+  }
+
+  const children = (await childrenRes.json()).results || [];
+
+  // ③ 逐页拿内容（storage 格式）和目前的版本号
+  const pages = [];
+  for (const child of children) {
+    const pageRes = await api
+      .asApp()
+      .requestConfluence(route`/wiki/api/v2/pages/${child.id}?body-format=storage`);
+
+    if (!pageRes.ok) {
+      console.error(`Page ${child.id} failed: ${pageRes.status}`);
+      continue;
+    }
+
+    const page = await pageRes.json();
+    pages.push({
+      id: page.id,
+      title: page.title,
+      area: extractAreaFromTitle(page.title),
+      versionNumber: page.version.number,
+      body: page.body.storage.value,
+      url: baseUrl + ((page._links && page._links.webui) || ''),
+    });
+  }
+
+  console.log(`Loaded handover "${overview.content.title}" with ${pages.length} work area pages`);
+  return { overviewTitle: overview.content.title, pages: pages };
+}
+
+// 从页面内容里认出所有问题
+function parseQuestions(page) {
+  const questions = [];
+  for (const match of page.body.matchAll(QUESTION_BLOCK_REGEX)) {
+    questions.push({
+      id: match[1],
+      area: page.area,
+      subject: htmlToText(match[2]),
+      evidence: htmlToText(match[3]),
+      question: htmlToText(match[4]),
+      answered: !match[5].includes('(pending)'),
+    });
+  }
+  return questions;
+}
+
+// 只匹配某一题的 Answer 那一行。分成三段：前面、旧回答、结尾的 </p>
+function buildAnswerRegex(questionId) {
+  return new RegExp(
+    `(<h3[^>]*>${questionId}\\s*${MIDDOT}[\\s\\S]*?<p[^>]*><strong>Answer:</strong>\\s*)([\\s\\S]*?)(</p>)`
+  );
+}
+
+// "q3"、"Q 3"、"3" 都统一成 "Q3"
+function normalizeQuestionId(id) {
+  const match = String(id || '').trim().match(/^q?\s*(\d+)$/i);
+  return match ? `Q${match[1]}` : null;
+}
+
+function questionNumber(id) {
+  return Number(id.slice(1));
+}
+
+// 子页面标题是 "Ada Isadora handover: IT Support · 时间"，取出中间的领域名
+function extractAreaFromTitle(title) {
+  const match = title.match(/handover: (.*?) · /);
+  return match ? match[1] : title;
+}
+
+// 去掉 HTML 标签，并把 &amp; 等转回普通符号
+function htmlToText(html) {
+  return String(html ?? '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&middot;/g, '·')
+    .replace(/&amp;/g, '&')
+    .trim();
 }
