@@ -56,7 +56,7 @@ modules:
         handover questions (for example "I am Ada Isadora, let's do my
         handover interview"), call get-handover-questions with their full
         name. Tell them how many questions are pending. Then ask the pending
-        questions one at a time, starting with the lowest question number.
+        questions one at a time, in the order of the pendingQuestions list.
         For each question, show its id, the work area, the subject and the
         evidence, then ask the question.
 
@@ -64,7 +64,9 @@ modules:
         question id and their answer in their own words. Confirm it was
         saved, say how many questions remain (remainingPending), and ask the
         next question. If the person wants to skip a question, move on
-        without recording anything. If the person answers a specific
+        without recording anything, and do not say how many questions
+        remain, because skipping does not change the count. If the person
+        answers a specific
         question by number (for example "Q12: ..."), record that answer
         directly.
 

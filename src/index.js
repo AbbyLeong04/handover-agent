@@ -463,11 +463,20 @@ function buildHandoverCategories(workItems, confluencePages, knowledgeConcentrat
     }
   }
 
+  // Jira 项目名单，用来合并名字相近的 Confluence 空间
+  const projectNames = [
+    ...new Set([
+      ...workItems.map((item) => item.project),
+      ...knowledgeConcentration.map((risk) => risk.projectName),
+    ]),
+  ];
+
   for (const page of confluencePages) {
+    const area = mergeAreaName(page.space, projectNames);
     for (const gap of page.gaps) {
       allQuestions.push({
         rule: gap.rule,
-        area: page.space, // Confluence：领域 = 空间
+        area: area, // Confluence：领域 = 空间（名字相近的会合并到 Jira 项目）
         ref: null,
         title: page.title,
         url: page.url,
@@ -549,6 +558,7 @@ export async function createHandoverPages(payload) {
 
   const daysLeft = calculateDaysLeft(departureDate);
   const generatedAt = new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+  const shortStamp = generatedAt.slice(5, 16); // 例如 "12-11 07:58"
   const personName = analysis.person.name;
 
   // ③ 给每个问题编号，再按"领域 → 类别"重新整理
@@ -559,7 +569,7 @@ export async function createHandoverPages(payload) {
     const overviewTitle =
       `Handover: ${personName}` +
       (departureDate ? ` (leaving ${departureDate})` : '') +
-      ` · ${generatedAt}`;
+      ` · ${shortStamp}`;
 
     const overviewPage = await createConfluencePage(
       space.id,
@@ -572,7 +582,7 @@ export async function createHandoverPages(payload) {
     // ⑤ 每个领域一个子页面（给接手的人）
     const areaPages = [];
     for (const area of areas) {
-      const areaTitle = `${personName} handover: ${area.area} · ${generatedAt}`;
+      const areaTitle = `${area.area} · ${personName} handover · ${shortStamp}`;
       const page = await createConfluencePage(
         space.id,
         areaTitle,
@@ -803,9 +813,23 @@ export async function getHandoverQuestions(payload) {
     return { error: 'Could not read any questions from the handover pages.' };
   }
 
-  const pending = allQuestions
-    .filter((q) => !q.answered)
-    .sort((a, b) => questionNumber(a.id) - questionNumber(b.id));
+  const unanswered = allQuestions.filter((q) => !q.answered);
+
+  // 同一个任务 / 页面的问题连在一起问：
+  // 先按"这个主题最早出现的编号"排，同一个主题里再按自己的编号排
+  const firstNumberBySubject = {};
+  for (const q of unanswered) {
+    const n = questionNumber(q.id);
+    if (firstNumberBySubject[q.subject] === undefined || n < firstNumberBySubject[q.subject]) {
+      firstNumberBySubject[q.subject] = n;
+    }
+  }
+
+  const pending = unanswered.sort(
+    (a, b) =>
+      firstNumberBySubject[a.subject] - firstNumberBySubject[b.subject] ||
+      questionNumber(a.id) - questionNumber(b.id)
+  );
 
   console.log(
     `Handover "${handover.overviewTitle}": ${allQuestions.length} questions, ${pending.length} pending`
@@ -990,10 +1014,15 @@ function questionNumber(id) {
   return Number(id.slice(1));
 }
 
-// 子页面标题是 "Ada Isadora handover: IT Support · 时间"，取出中间的领域名
+// 子页面标题是 "IT Support · Ada Isadora handover · 12-11 07:58"，取出最前面的领域名
 function extractAreaFromTitle(title) {
-  const match = title.match(/handover: (.*?) · /);
-  return match ? match[1] : title;
+  // 旧格式："Ada Isadora handover: IT Support · 时间"
+  const oldFormat = title.match(/handover: (.*?) · /);
+  if (oldFormat) return oldFormat[1];
+
+  // 新格式："IT Support · Ada Isadora handover · 时间"
+  const newFormat = title.match(/^(.*?) · /);
+  return newFormat ? newFormat[1] : title;
 }
 
 // 去掉 HTML 标签，并把 &amp; 等转回普通符号
@@ -1006,4 +1035,14 @@ function htmlToText(html) {
     .replace(/&middot;/g, '·')
     .replace(/&amp;/g, '&')
     .trim();
+}
+
+// 如果空间名以某个 Jira 项目名开头（例如 "Mobile Development" 以 "Mobile Dev" 开头），就合并成同一个领域
+function mergeAreaName(spaceName, projectNames) {
+  const space = (spaceName || '').toLowerCase();
+  const match = projectNames.find((project) => {
+    const p = (project || '').toLowerCase();
+    return p.length >= 4 && p !== space && space.startsWith(p);
+  });
+  return match || spaceName;
 }
