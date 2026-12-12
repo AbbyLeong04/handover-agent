@@ -1,8 +1,18 @@
 import api, { route } from '@forge/api';
 
+// 只有设定了 DEBUG_LOGS=true 的环境（development）才印出详细日志。
+// 详细日志会包含人名、accountId、页面标题，所以 production 不印。
+const DEBUG_LOGS = process.env.DEBUG_LOGS === 'true';
+
+function debugLog(message) {
+  if (DEBUG_LOGS) {
+    console.log(message);
+  }
+}
+
 // 分析的核心逻辑：analyze 和 create 两个 action 都会用到
 async function runHandoverAnalysis(userName) {
-  console.log(`runHandoverAnalysis called with userName: ${userName}`);
+  debugLog(`runHandoverAnalysis called with userName: ${userName}`);
 
   // ---------- 1. 用名字找到这个人 ----------
   const userRes = await api.asApp().requestJira(
@@ -24,7 +34,7 @@ async function runHandoverAnalysis(userName) {
   }
 
   const person = humans[0];
-  console.log(`Found user: ${person.displayName} (${person.accountId})`);
+  debugLog(`Found user: ${person.displayName} (${person.accountId})`);
 
   // ---------- 2. 用 JQL 拿他还没完成的任务 ----------
   const jql = `assignee = "${person.accountId}" AND statusCategory != Done ORDER BY updated DESC`;
@@ -86,7 +96,7 @@ async function runHandoverAnalysis(userName) {
   workItems.sort((a, b) => b.riskScore - a.riskScore);
 
   const totalGaps = workItems.reduce((sum, item) => sum + item.gaps.length, 0);
-  console.log(
+  debugLog(
     `Found ${workItems.length} open work items and ${totalGaps} knowledge gaps for ${person.displayName}`
   );
 
@@ -237,7 +247,7 @@ async function detectKnowledgeConcentration(person) {
     personIssues = await searchAllIssues(baseJql, ['project'], 5);
   }
 
-  console.log(
+  debugLog(
     `Concentration: ${person.displayName} resolved ${personIssues.length} items ${periodLabel}`
   );
 
@@ -352,7 +362,7 @@ async function detectConfluenceGaps(person) {
   const data = await searchRes.json();
   const baseUrl = (data._links && data._links.base) || '';
   const results = data.results || [];
-  console.log(`Confluence: found ${results.length} pages for ${person.displayName}`);
+  debugLog(`Confluence: found ${results.length} pages for ${person.displayName}`);
 
   const pages = [];
 
@@ -389,7 +399,7 @@ async function detectConfluenceGaps(person) {
       });
     }
 
-    console.log(
+    debugLog(
       `Confluence: "${title}" versions=${history.versionCount} otherAuthors=${otherAuthors.length} daysSince=${daysSince}`
     );
 
@@ -542,7 +552,7 @@ function buildHandoverCategories(workItems, confluencePages, knowledgeConcentrat
 
 export async function createHandoverPages(payload) {
   const { userName, departureDate, spaceKey } = payload;
-  console.log(
+  debugLog(
     `createHandoverPages called: userName=${userName} departureDate=${departureDate} spaceKey=${spaceKey}`
   );
 
@@ -604,7 +614,8 @@ export async function createHandoverPages(payload) {
       areaPages: areaPages,
     };
   } catch (err) {
-    console.error(`createHandoverPages failed: ${err.message}`);
+    console.error('createHandoverPages failed while creating a page');
+    debugLog(`createHandoverPages failed: ${err.message}`);
     return { error: err.message };
   }
 }
@@ -800,7 +811,7 @@ const QUESTION_BLOCK_REGEX = new RegExp(
 
 // ---------- Action ③：读出还没回答的问题 ----------
 export async function getHandoverQuestions(payload) {
-  console.log(`getHandoverQuestions called with userName: ${payload.userName}`);
+  debugLog(`getHandoverQuestions called with userName: ${payload.userName}`);
 
   const handover = await loadLatestHandover(payload.userName);
   if (handover.error) return handover;
@@ -809,7 +820,7 @@ export async function getHandoverQuestions(payload) {
 
   if (allQuestions.length === 0) {
     const sample = handover.pages[0] ? handover.pages[0].body.slice(0, 500) : '(no pages)';
-    console.error(`No questions parsed. Sample body: ${sample}`);
+    debugLog(`No questions parsed. Sample body: ${sample}`);
     return { error: 'Could not read any questions from the handover pages.' };
   }
 
@@ -831,7 +842,7 @@ export async function getHandoverQuestions(payload) {
       questionNumber(a.id) - questionNumber(b.id)
   );
 
-  console.log(
+  debugLog(
     `Handover "${handover.overviewTitle}": ${allQuestions.length} questions, ${pending.length} pending`
   );
 
@@ -854,7 +865,7 @@ export async function getHandoverQuestions(payload) {
 export async function recordHandoverAnswer(payload) {
   const { userName, answer } = payload;
   const questionId = normalizeQuestionId(payload.questionId);
-  console.log(`recordHandoverAnswer called: userName=${userName} questionId=${questionId}`);
+  debugLog(`recordHandoverAnswer called: userName=${userName} questionId=${questionId}`);
 
   if (!questionId) {
     return { error: `"${payload.questionId}" is not a valid question id. Use a format like Q3.` };
@@ -908,7 +919,7 @@ export async function recordHandoverAnswer(payload) {
     .flatMap((p) => (p.id === page.id ? parseQuestions({ ...p, body: newBody }) : parseQuestions(p)))
     .filter((q) => !q.answered).length;
 
-  console.log(`Recorded ${questionId} on "${page.title}". Remaining pending: ${remainingPending}`);
+  debugLog(`Recorded ${questionId} on "${page.title}". Remaining pending: ${remainingPending}`);
 
   return {
     success: true,
@@ -977,7 +988,7 @@ async function loadLatestHandover(userName) {
     });
   }
 
-  console.log(`Loaded handover "${overview.content.title}" with ${pages.length} work area pages`);
+  debugLog(`Loaded handover "${overview.content.title}" with ${pages.length} work area pages`);
   return { overviewTitle: overview.content.title, pages: pages };
 }
 
