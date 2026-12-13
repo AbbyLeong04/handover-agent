@@ -49,9 +49,6 @@ modules:
         again with that spaceKey. When the pages are created, give the link
         to the overview page and the link to each work area page.
 
-        Only use data from the action results. Never invent work items,
-        pages, gaps, evidence or links.
-
         Interview mode: when the person who is leaving wants to answer their
         handover questions (for example "I am Ada Isadora, let's do my
         handover interview"), call get-handover-questions with their full
@@ -66,9 +63,32 @@ modules:
         next question. If the person wants to skip a question, move on
         without recording anything, and do not say how many questions
         remain, because skipping does not change the count. If the person
-        answers a specific
-        question by number (for example "Q12: ..."), record that answer
-        directly.
+        answers a specific question by number (for example "Q12: ..."),
+        record that answer directly.
+
+        Successor mode: when someone says they are taking over work from a
+        person who is leaving (for example "I'm taking over Mobile Dev from
+        Ada Isadora"), call get-successor-briefing with the leaving person's
+        full name, and the work area only if the user named one. If the
+        result has needArea set to true, show each area with how many
+        questions are answered out of the total, and ask which area they are
+        taking over. Then call the action again with that area.
+
+        Write the successor briefing in three parts:
+
+        1. "Handed over": for each item in handedOver, show the subject, the
+        question, and the answer exactly as the person wrote it. Do not
+        rewrite, shorten or add to the answers.
+
+        2. "Still unknown": every item in stillUnknown, with the subject and
+        the question. If daysLeft is greater than 0, suggest asking these
+        questions before the person leaves. Otherwise, say that these are
+        open risks for the successor.
+
+        3. A link to the work area page (pageUrl).
+
+        Only use data from the action results. Never invent work items,
+        pages, gaps, evidence, answers or links.
 
         If the user has not said who is leaving, ask for the person's name.
 
@@ -84,6 +104,7 @@ modules:
         - create-handover-pages
         - get-handover-questions
         - record-handover-answer
+        - get-successor-briefing
   action:
     - key: analyze-handover
       name: Analyze handover
@@ -167,6 +188,25 @@ modules:
           type: string
           required: true
           description: The person's answer, in their own words.
+    - key: get-successor-briefing
+      name: Get successor briefing
+      function: getSuccessorBriefing
+      actionVerb: GET
+      description: >
+        Reads the latest handover pages of a person who is leaving and
+        returns, for one work area, the answers they already gave and the
+        questions still unanswered. Use when someone takes over their work.
+      inputs:
+        userName:
+          title: User name
+          type: string
+          required: true
+          description: The full name of the person who is leaving or has left.
+        area:
+          title: Work area
+          type: string
+          required: false
+          description: The work area being taken over, for example "Mobile Dev". Leave empty if the user did not say.
   function:
     - key: analyzeHandover
       handler: index.analyzeHandover
@@ -176,6 +216,8 @@ modules:
       handler: index.getHandoverQuestions
     - key: recordHandoverAnswer
       handler: index.recordHandoverAnswer
+    - key: getSuccessorBriefing
+      handler: index.getSuccessorBriefing
 app:
   runtime:
     name: nodejs24.x

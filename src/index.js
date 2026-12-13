@@ -992,17 +992,26 @@ async function loadLatestHandover(userName) {
   return { overviewTitle: overview.content.title, pages: pages };
 }
 
-// 从页面内容里认出所有问题
+// 从页面内容里认出所有问题（也取出回答的内容，给接手人简报用）
 function parseQuestions(page) {
   const questions = [];
   for (const match of page.body.matchAll(QUESTION_BLOCK_REGEX)) {
+    const answered = !match[5].includes('(pending)');
+    const answerText = htmlToText(match[5]);
+    const recorded = answerText.match(/\(recorded (\d{4}-\d{2}-\d{2})\)/);
+
     questions.push({
       id: match[1],
       area: page.area,
       subject: htmlToText(match[2]),
       evidence: htmlToText(match[3]),
       question: htmlToText(match[4]),
-      answered: !match[5].includes('(pending)'),
+      answered: answered,
+      // 回答的原文（去掉后面的 "(recorded 日期)"）
+      answer: answered
+        ? answerText.replace(/\s*\(recorded \d{4}-\d{2}-\d{2}\)\s*$/, '').trim()
+        : null,
+      recordedOn: recorded ? recorded[1] : null,
     });
   }
   return questions;
@@ -1056,4 +1065,93 @@ function mergeAreaName(spaceName, projectNames) {
     return p.length >= 4 && p !== space && space.startsWith(p);
   });
   return match || spaceName;
+}
+
+// ================== Action ⑤：接手人简报（只读） ==================
+
+export async function getSuccessorBriefing(payload) {
+  const userName = payload.userName;
+  const requestedArea = (payload.area || '').trim();
+  debugLog(`getSuccessorBriefing called: userName=${userName} area=${requestedArea}`);
+
+  const handover = await loadLatestHandover(userName);
+  if (handover.error) return handover;
+
+  // ① 每个领域的进度：已回答几题 / 一共几题
+  const areaSummaries = handover.pages.map((page) => {
+    const questions = parseQuestions(page);
+    return {
+      area: page.area,
+      answered: questions.filter((q) => q.answered).length,
+      total: questions.length,
+    };
+  });
+
+  // ② 没说要看哪个领域 → 请用户选
+  if (!requestedArea) {
+    return {
+      needArea: true,
+      message: 'Ask the user which work area they are taking over.',
+      overviewTitle: handover.overviewTitle,
+      areas: areaSummaries,
+    };
+  }
+
+  // ③ 找到那个领域的页面
+  const page = findAreaPage(handover.pages, requestedArea);
+  if (!page) {
+    return {
+      needArea: true,
+      message: `No work area matches "${requestedArea}". Ask the user to pick one of the areas.`,
+      overviewTitle: handover.overviewTitle,
+      areas: areaSummaries,
+    };
+  }
+
+  // ④ 分成"已经交代的"和"还不知道的"
+  const questions = parseQuestions(page).sort((a, b) => questionNumber(a.id) - questionNumber(b.id));
+  const handedOver = questions.filter((q) => q.answered);
+  const stillUnknown = questions.filter((q) => !q.answered);
+
+  // ⑤ 从总页面标题里取出离职日期，算出还剩几天
+  const leaving = handover.overviewTitle.match(/\(leaving (\d{4}-\d{2}-\d{2})\)/);
+  const departureDate = leaving ? leaving[1] : null;
+
+  console.log(
+    `Successor briefing: ${handedOver.length} answered, ${stillUnknown.length} still unknown`
+  );
+
+  return {
+    overviewTitle: handover.overviewTitle,
+    area: page.area,
+    pageUrl: page.url,
+    departureDate: departureDate,
+    daysLeft: calculateDaysLeft(departureDate),
+    answeredCount: handedOver.length,
+    unansweredCount: stillUnknown.length,
+    handedOver: handedOver.map((q) => ({
+      id: q.id,
+      subject: q.subject,
+      question: q.question,
+      answer: q.answer,
+      recordedOn: q.recordedOn,
+    })),
+    stillUnknown: stillUnknown.map((q) => ({
+      id: q.id,
+      subject: q.subject,
+      evidence: q.evidence,
+      question: q.question,
+    })),
+  };
+}
+
+// 找领域页面：先找名字完全一样的（不分大小写），再找"互相包含"的（例如 "mobile" 找到 "Mobile Dev"）
+function findAreaPage(pages, requestedArea) {
+  const wanted = requestedArea.toLowerCase();
+  const exact = pages.find((p) => p.area.toLowerCase() === wanted);
+  if (exact) return exact;
+  return pages.find((p) => {
+    const area = p.area.toLowerCase();
+    return area.includes(wanted) || wanted.includes(area);
+  });
 }
